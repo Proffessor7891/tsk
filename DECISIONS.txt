@@ -1,0 +1,98 @@
+DECISIONS.txt
+
+--- What I chose and why ---
+
+Delivery: sendBeacon + fetch(keepalive) fallback
+sendBeacon is the right tool here — it survives page unload without blocking navigation.
+It returns false if the browser can't queue it (payload too big, not supported), so I fall
+back to fetch with keepalive:true. Both POST JSON so the server side is simple.
+
+Batching: one payload, sent once
+Accumulate all events in memory, flush everything in a single request. Keeps things
+simple and avoids repeated CORS preflights. A `hasSent` flag guards against double-sends
+when multiple triggers fire at nearly the same time (e.g. 'ended' right before
+'beforeunload').
+
+Send triggers:
+  - video 'ended' / 'error'  — natural end or playback failure
+  - MutationObserver on adEl — catches the skip button (finishAd sets display:none;
+    I can't intercept that without touching the host page's JS)
+  - 'pagehide' + 'beforeunload' — page close / navigation
+
+Visitor ID: UUID v4 in localStorage
+Persistent across sessions, no cookies needed. Wrapped in try/catch because Safari
+throws on localStorage in private mode — in that case the visitor just gets a fresh
+UUID each load, which is fine for a POC. In production I'd use crypto.randomUUID().
+
+Viewable seconds: IntersectionObserver + Set<floor(currentTime)>
+IntersectionObserver at threshold 0.5 tells me when ≥50% of the ad is on screen.
+A Set of Math.floor(currentTime) values gives me unique integer seconds cheaply —
+timeupdate fires ~4 times per second so I'd get duplicates without the Set.
+I only add to the Set while !paused && !ended to avoid counting seeked-to positions.
+Fallback: if IntersectionObserver isn't available, isAdVisible = true (all playback
+seconds are counted; less accurate but doesn't break).
+
+Milestone detection: pure function, percentage-based
+checkMilestones() takes currentTime, duration, and a firedMap it mutates in place.
+Pure function so it's easy to test in Node without any DOM mocks. Edge cases (duration
+= 0, NaN, Infinity) return [] safely.
+
+Unmute: first transition only
+The spec says "on what second" (singular). I record the first muted→unmuted transition
+and ignore any subsequent ones. That's the meaningful engagement signal for an ad.
+
+Code structure: IIFE + conditional module.exports
+IIFE keeps everything out of the global scope. Browser init is gated on
+typeof document !== 'undefined' so Node.js can require() the file without errors.
+module.exports at the bottom exposes the pure helpers for Jest.
+tracker.built.js is the same logic, manually inlined to one line. In production
+esbuild + terser would produce that automatically.
+
+document.currentScript is captured at the very top of the IIFE before any async
+boundary (it becomes null after the first tick). Fallback: query the last
+script[data-endpoint] in the DOM.
+
+--- What I skipped ---
+
+No retry logic — sendBeacon covers the main failure mode and adding backoff/queuing
+was too much for the time budget.
+
+No CSP audit — the script uses fetch and Blob; production would need testing against
+the host page's policy.
+
+Third-party embed — localStorage doesn't work cross-origin. Out of scope here.
+
+Only tracks the first [data-track="ad"] element on the page.
+
+No TypeScript / no Service Worker delivery queue.
+
+--- Production notes ---
+
+- Real build pipeline: esbuild + terser, content-hashed output.
+- crypto.randomUUID() instead of Math.random() UUID.
+- Debug mode via data-debug="true" attribute for easier integration testing.
+- Questions I'd clarify before shipping:
+    * Viewable seconds: count any second touched by timeupdate, or only complete seconds?
+    * Multiple unmute events or just the first?
+    * Distinguish "ad ended naturally" from "ad skipped" in the event type?
+    * Max payload size vs sendBeacon's ~64 KB limit?
+- Add Playwright e2e tests that verify the actual payload against a mock server.
+
+--- Safari ---
+
+pagehide: beforeunload is unreliable on iOS Safari (BFCache). I listen to both events.
+
+Autoplay/muted: test page starts muted which is required by autoplay policy. The
+volumechange listener picks up any user unmute.
+
+IntersectionObserver: available since Safari 12.1; the isAdVisible=true fallback
+covers anything older.
+
+sendBeacon: available since Safari 11.1; fetch keepalive is the fallback, though
+Safari has historically had issues with keepalive on unload — hence preferring beacon.
+
+localStorage in private mode: Safari throws a SecurityError. All access is in try/catch.
+
+BFCache: pagehide fires with persisted=true when the page goes into BFCache but isn't
+destroyed. The hasSent flag prevents a second payload if the user navigates back and
+then away again. Good enough for a POC; production would reset state on 'pageshow'.

@@ -1,0 +1,11 @@
+{
+  "name": "ad-tracker",
+  "version": "1.0.0",
+  "description": "Minimal ad tracking script POC",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "jest": "^29.0.0"
+  }
+}
